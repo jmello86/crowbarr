@@ -27,8 +27,10 @@ Intel Arc GPUs on Linux x86_64, including Unraid. `latest-intel` is an alias for
 the same verified build. See [Unraid / Arc A770](docs/unraid.md#intel-arc-a770)
 or [Intel Docker Compose](docs/docker.md#intel-arc) for device access and setup.
 Choose **Intel GPU · XPU** and **FP16** in Settings after installing.
-Version **0.4.13** fixes detection timeouts on Unraid hosts where inference libraries
-take more than 20 seconds to initialize. Hardware checks now allow up to two minutes.
+In **0.4.18**, compare the configured device with the actual device and precision
+in job details. A cached transcript describes earlier work. CPU fallback does not
+confirm GPU inference. Intel uses XPU index 0, so expose only the intended render
+device on multi-GPU hosts. Hardware checks can take up to two minutes.
 
 The [Intel image workflow](https://github.com/jmello86/crowbarr/actions/workflows/intel-image.yml) runs the tests,
 builds the amd64 image, and checks dependencies, real speech on CPU, and server
@@ -157,21 +159,37 @@ See [workflow.html](workflow.html) for a detailed walk-through of each pipeline 
 
 ## Development
 
-Requires Python 3.11+ and FFmpeg. See [CONTRIBUTING.md](CONTRIBUTING.md) for versioning and changelog rules.
+Use Python 3.11–3.13 with both `ffmpeg` and `ffprobe` on PATH. The core install
+includes FastAPI, Uvicorn, HTTPX and Pydantic. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the code map, current work and release rules.
 
 ```sh
 # Setup and testing
-python3 -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv
+. .venv/bin/activate
 pip install -e '.[test]'
+ruff check crowbarr tests integrations packaging
 pytest
-ruff check crowbarr tests integrations
+pip wheel --no-deps . -w dist
 
 # Run local development server
-crowbarr --host 127.0.0.1 --port 8449
+CROWBARR_DATA="$PWD/data" crowbarr --host 127.0.0.1 --port 8449
 
 # Optional: real media processing locally
 pip install -e '.[inference]'
 ```
+
+The server runs in the foreground. Stop it before installing optional inference
+dependencies (faster-whisper and WhisperX), then restart. Use a fresh private data
+directory for development. The default is `./data`. Set `CROWBARR_HOST=127.0.0.1`
+and `CROWBARR_PORT=8449` to use those defaults without CLI flags. Otherwise the
+host defaults to all interfaces. Set the dashboard password before adding services.
+
+Compose uses separate host settings in [the example environment](.env.example).
+For example, set `CROWBARR_CONFIG_DIR=/srv/crowbarr/config` and
+`CROWBARR_MEDIA_DIR=/srv/media` in an untracked `.env`. Match UID/GID to the
+service account. Keep container mount paths stable across upgrades. Follow the
+[stopped-service backup and rollback procedure](docs/migration.md) before updating.
 
 To build container images locally:
 ```sh
