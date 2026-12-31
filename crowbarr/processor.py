@@ -22,6 +22,7 @@ from .library import allowed, signature, source_subtitle, subtitle_sources
 from .media import (
     ReviewRequired,
     audio_candidates,
+    audio_timeline,
     choose_audio,
     duration_seconds,
     embedded_subtitles,
@@ -29,7 +30,7 @@ from .media import (
     probe,
     unreadable_subtitles,
 )
-from .subtitles import Cue, Word, match_passages, parse_srt, render_srt, validate_cues
+from .subtitles import Cue, Word, match_cache, match_passages, parse_srt, render_srt, validate_cues
 from .version import RECOGNITION_POLICY_VERSION
 
 # How much of a retimed file has to come from its own matched speech. Cues with nothing
@@ -291,6 +292,15 @@ def _audit_source(cues, words, duration, windows, indices=None):
     return result
 
 
+def _writable(words: list[Word], settings: Settings) -> list[Word]:
+    """Words fit to put on screen.
+
+    With the voice filter off the model also guesses at noise. Recognition scores those
+    stretches zero, and they are left out of a subtitle written from the transcript.
+    """
+    return [w for w in words if w.probability > 0] if settings.high_accuracy else words
+
+
 def _recognized_words(
     media: Path,
     audio: Path,
@@ -300,6 +310,7 @@ def _recognized_words(
     transcriber,
     windows=None,
     speech_filter: bool = True,
+    ensure_audio=None,
 ) -> tuple[list[Word], list[str], bool]:
     stat = media.stat()
     transcript_key = hashlib.sha256(
@@ -315,6 +326,7 @@ def _recognized_words(
                 "compute_type": settings.compute_type,
                 "allow_untagged_audio": settings.allow_untagged_audio,
                 "windows": windows,
+                **({"external_asr": settings.external_asr.identity()} if settings.external_asr.enabled else {}),
                 # Absent when on, so transcripts cached before this option stay valid.
                 **({} if speech_filter else {"speech_filter": False}),
             },
@@ -337,6 +349,8 @@ def _recognized_words(
                 return words, list(payload.get("issues", [])), True
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             pass
+    if ensure_audio is not None:
+        audio = ensure_audio()
     if windows:
         from .inference import transcribe_windows
 
@@ -398,9 +412,11 @@ def process(
     token = runtime_reporter.set(
         lambda runtime: db.update(job["id"], recognition_runtime=json.dumps(runtime))
     )
+    lexical = match_cache.set({})
     try:
         return _process(job, settings, directory, db, transcriber, aligner)
     finally:
+        match_cache.reset(lexical)
         runtime_reporter.reset(token)
 
 
@@ -455,7 +471,13 @@ def _process(
     work.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"{job['id']}-", dir=work) as temporary:
         audio = Path(temporary) / "audio.wav"
-        offset, duration = extract_audio(media, audio, metadata, audio_stream)
+        offset, duration = audio_timeline(metadata, audio_stream)
+
+        def ensure_audio():
+            # Cache-only audits and provider retries need no PCM materialization.
+            if not audio.exists():
+                extract_audio(media, audio, metadata, audio_stream)
+            return audio
         issues = []
         warnings = []
         if audio_selection["note"]:
@@ -513,7 +535,7 @@ def _process(
                 except (ValueError, AttributeError):
                     language_evidence = None
             if language_evidence is None:
-                language_evidence = verify_audio_language(audio, settings, cache)
+                language_evidence = verify_audio_language(ensure_audio(), settings, cache)
                 atomic_write(language_path, json.dumps(language_evidence))
         # An English track Crowbarr cannot decode is still worth reporting: without this
         # the job looks as though the file had no English subtitle at all.
@@ -567,13 +589,13 @@ def _process(
         if cache_transcript:
             words, transcription_issues, transcript_cache_hit = _recognized_words(
                 media, audio, settings, directory, cache, transcriber, windows=windows,
-                speech_filter=not (settings.high_accuracy and candidates and not windows),
+                speech_filter=not (settings.high_accuracy and not windows), ensure_audio=ensure_audio,
             )
             # Say so plainly: a reused transcript finishes in seconds, and that speed
             # must not be mistaken for what a file takes the first time.
             db.update(job["id"], cached=1 if transcript_cache_hit else 0)
         else:
-            words, transcription_issues = transcriber(audio, settings, cache)
+            words, transcription_issues = transcriber(ensure_audio(), settings, cache)
             transcript_cache_hit = False
         # ASR uncertainty is local evidence quality, not a global publication veto.
         warnings.extend(transcription_issues)
@@ -617,7 +639,7 @@ def _process(
             db.update(job["id"], stage=recognition_stage[0])
             words, transcription_issues, transcript_cache_hit = _recognized_words(
                 media, audio, settings, directory, cache, transcriber,
-                speech_filter=not settings.high_accuracy,
+                speech_filter=not settings.high_accuracy, ensure_audio=ensure_audio,
             )
             warnings.extend(transcription_issues)
             windows = []
@@ -644,7 +666,9 @@ def _process(
         selected = max(candidates, key=candidate_rank) if candidates else None
         original = selected["cues"] if selected else []
         db.update(job["id"], stage="Matching authored subtitles")
-        passages, report = match_passages(original, words, settings.min_match_ratio)
+        passages, report = match_passages(
+            original, words if original else _writable(words, settings), settings.min_match_ratio
+        )
         if windows and selected:
             report["matched_token_ratio"] = selected["audit"]["matched_token_ratio"]
         report.update(
@@ -679,8 +703,22 @@ def _process(
                 and before["matched_token_ratio"] < 0.5
             )
             if needs_alternative and settings.bazarr.url and settings.providers():
-                from .bazarr import try_alternative
+                from .bazarr import remove_rejected_download, try_alternative
 
+                if current(job, settings):
+                    removed = [
+                        c["path"].name
+                        for c in candidates
+                        if c["kind"] == "external"
+                        and c["audit"]["decision"] in UNUSABLE
+                        and remove_rejected_download(directory, media, c["path"], c["audit"]["reason"])
+                    ]
+                    if removed:
+                        # The remaining files are the input now, so this is not a change to
+                        # audit again.
+                        report["removed_downloads"] = removed
+                        job["signature"] = signature(media, source_subtitle(media, settings), settings)
+                        db.update(job["id"], signature=job["signature"])
                 db.update(job["id"], stage="Searching Bazarr alternatives before generation")
                 report["bazarr"] = try_alternative(settings, db, media, directory, job["id"])
                 atomic_write(directory / "reports" / f"{job['id']}.json", json.dumps(report, indent=2))
@@ -702,7 +740,12 @@ def _process(
                 # fresh subtitle costs nothing beyond what proving that spent, and
                 # parking the episode would throw the transcript away. The rejected
                 # sidecar is left on disk exactly as it was; Crowbarr publishes beside it.
-                if selected["kind"] == "external" and settings.bazarr.url and settings.providers():
+                if (
+                    selected["kind"] == "external"
+                    and selected["path"].exists()
+                    and settings.bazarr.url
+                    and settings.providers()
+                ):
                     from .bazarr import reject_source
 
                     report["rejected_source_hash"] = reject_source(
@@ -710,16 +753,8 @@ def _process(
                     )
                 report["replaced_source"] = selected["label"]
                 db.update(job["id"], stage="Generating a fresh subtitle for mismatched content")
-                if settings.high_accuracy:
-                    # Only the audit is proven with the filter off. A subtitle people read
-                    # is still written from the filtered transcript.
-                    db.update(job["id"], stage="Recognizing speech for a fresh subtitle")
-                    if cache_transcript:
-                        words, *_ = _recognized_words(media, audio, settings, directory, cache, transcriber)
-                    else:
-                        words, _ = transcriber(audio, settings, cache)
                 original, selected = [], None
-                passages, rewritten = match_passages(original, words, settings.min_match_ratio)
+                passages, rewritten = match_passages(original, _writable(words, settings), settings.min_match_ratio)
                 report.update(rewritten, mode="generated")
             elif before["decision"] == "pass" or not _worth_retiming(report):
                 # A verdict decides whether the timing needs replacing, not whether it
@@ -837,7 +872,7 @@ def _process(
             if refine_generated:
                 alignment_passages = _distributed_sample(eligible_passages, duration)
                 try:
-                    aligned, alignment_issues = aligner(audio, alignment_passages, settings, cache)
+                    aligned, alignment_issues = aligner(ensure_audio(), alignment_passages, settings, cache)
                 except ImportError:
                     # Minimal source installs can omit optional refinement dependencies.
                     # Keep usable Whisper timings and report the missing capability.
@@ -902,8 +937,6 @@ def _process(
                 )
             if not verdict["accepted"]:
                 issues.append(f"Retimed subtitle withheld because {verdict['reason']}")
-            if settings.high_accuracy:
-                issues.append("High Accuracy keeps retimed subtitles held for review")
         report.update(
             {
                 "mode": "authored_timing" if original else "generated",

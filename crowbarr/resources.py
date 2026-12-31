@@ -85,9 +85,18 @@ def gate(settings, metrics: dict) -> str:
     ram = metrics["ram_available_mb"]
     if ram is not None and ram < settings.min_free_ram_mb:
         return f"Waiting for {settings.min_free_ram_mb} MB available RAM ({ram} MB available)"
+    # A remote scheduler owns its GPU admission. XPU warm mode additionally
+    # honors global memory evidence from the bounded cached runtime probe,
+    # but never treats missing/unsupported/stale telemetry as a measurement.
+    if settings.external_asr.enabled:
+        return ""
+    sampled = metrics.get("gpu_memory_sampled_at")
+    fresh_xpu = (settings.device == "xpu" and settings.warm_model_seconds > 0
+                 and metrics.get("gpu_memory_source") == "torch.xpu.mem_get_info"
+                 and sampled is not None and 0 <= time.time() - sampled <= 300)
     if (
-        settings.device == "cuda"
-        and metrics["vram_free_mb"] is not None
+        (settings.device == "cuda" or fresh_xpu)
+        and metrics.get("vram_free_mb") is not None
         and metrics["vram_free_mb"] < settings.min_free_vram_mb
     ):
         return f"Waiting for {settings.min_free_vram_mb} MB free GPU memory"

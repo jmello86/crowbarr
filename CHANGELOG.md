@@ -100,6 +100,17 @@ release with split versioning requeues nothing.
 `APPLICATION_VERSION`. Identifies a published release. Changing it alone never
 re-audits anything.
 
+### 0.4.21 (candidate)
+
+- Index audit anchor lookups, skip empty-source lexical matching work, materialize audio only on demand, and reconcile the affected media path after a completed publication rather than waking full discovery.
+- Opt-in bounded warm Intel recognition worker; 0 seconds (default) preserves per-job isolation. Recycle on idle, pause, settings or priority changes, failures, and cancellation.
+- Optional private ASR endpoint with strict per-word confidence, language, revision and speech-filter validation. Disabled by default; incompatible responses fail closed. No recognition or audit policy bump from the performance changes.
+- Upstream High Accuracy and Bazarr behavior is incorporated from 0.4.20; test the candidate in isolation before production.
+
+### 0.4.20
+
+- Merge official 0.4.20; retain fork-specific Intel inference and concurrent discovery.
+
 ### 0.4.18
 
 - Show the configured recognition device, current job's actual device and compute
@@ -318,6 +329,26 @@ Entries before `0.3.2` are reconstructed from commit history rather than written
 release time.
 
 ## Official upstream application history
+### 0.4.20
+
+- With High Accuracy on, subtitles Crowbarr writes now come from the transcript made with the voice filter off, so they miss fewer lines. Subtitles already written are not redone.
+
+### 0.4.19
+
+- Bazarr alternatives are no longer downloaded more than once each. Repeats used up the attempt limit and led to generated subtitles while other alternatives were left untried.
+- Subtitles whose release name is for another film are no longer downloaded, and file hash matches are tried last after one has failed.
+- A subtitle Bazarr downloaded for Crowbarr is deleted if the audit rejects it. A copy is kept in Crowbarr's data folder. Subtitles that were already there are not touched.
+- The dashboard names films and shows skipped because Radarr or Sonarr does not monitor them.
+- Plex switches to a subtitle Crowbarr publishes when a different one in the same language was selected.
+
+### 0.4.18
+
+- High Accuracy now publishes retimed subtitles automatically when they pass the usual checks.
+
+### 0.4.17
+
+- Fix queue lookups that could stall processing and cause library scans to fail with “database is locked” on large Sonarr and Radarr libraries.
+- Keep the speech model table aligned with the other settings and indent only the downloads for refinement.
 
 ### 0.4.15
 

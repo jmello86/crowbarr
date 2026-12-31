@@ -106,3 +106,20 @@ def test_snapshot_module_does_not_import_torch():
         "import crowbarr.resources; import sys; assert 'torch' not in sys.modules"],
         capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+def test_warm_intel_and_remote_admission():
+    import time
+
+    from crowbarr.config import Settings
+
+    metrics = {"ram_available_mb": 4096, "vram_free_mb": 100,
+               "gpu_memory_source": "torch.xpu.mem_get_info", "gpu_memory_sampled_at": time.time()}
+    local = Settings(device="xpu", compute_type="float16", warm_model_seconds=60)
+    assert "GPU memory" in resources.gate(local, metrics)
+    assert resources.gate(local.model_copy(update={"warm_model_seconds": 0}), metrics) == ""
+    assert resources.gate(local, {**metrics, "gpu_memory_sampled_at": time.time() - 301}) == ""
+    assert resources.gate(local, {**metrics, "gpu_memory_source": "device_properties"}) == ""
+    remote = Settings(device="cuda", external_asr={"enabled": True, "url": "http://private/v1",
+                                                   "model": "whisper", "revision": "v1"})
+    assert resources.gate(remote, metrics) == ""

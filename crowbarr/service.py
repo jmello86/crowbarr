@@ -15,7 +15,7 @@ from pathlib import Path
 from .config import ConfigStore, Settings, atomic_write
 from .db import Database, StaleJob
 from .integrations import deliver_plex, plex_activity, refresh_plex
-from .library import scan
+from .library import queue_media, scan
 from .media import ReviewRequired
 from .resources import gate, quiet
 from .resources import snapshot as resource_snapshot
@@ -23,12 +23,9 @@ from .resources import snapshot as resource_snapshot
 log = logging.getLogger("crowbarr")
 
 
-def run_job(directory: str, job: dict, settings_data: dict) -> None:
+def _setup_process(background: bool) -> None:
     os.setsid()  # Include FFmpeg descendants when a job is stopped or times out.
-    from .processor import process
-
-    settings = Settings.model_validate(settings_data)
-    if job.get("origin", "backlog") not in {"manual", "import"}:
+    if background:
         os.nice(10)
         import subprocess
 
@@ -36,6 +33,17 @@ def run_job(directory: str, job: dict, settings_data: dict) -> None:
             subprocess.run(["ionice", "-c", "3", "-p", str(os.getpid())], capture_output=True, timeout=3)
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+def run_job(directory: str, job: dict, settings_data: dict) -> None:
+    _setup_process(job.get("origin", "backlog") not in {"manual", "import"})
+    _run_job(directory, job, settings_data)
+
+
+def _run_job(directory: str, job: dict, settings_data: dict) -> None:
+    from .processor import process
+
+    settings = Settings.model_validate(settings_data)
     db = Database(Path(directory) / "crowbarr.db")
     db.bind_worker(job)
     try:
@@ -83,6 +91,77 @@ def run_job(directory: str, job: dict, settings_data: dict) -> None:
             pass
 
 
+def _warm_loop(directory, connection, background):
+    """One job at a time. A crash/cancel kills this entire process group."""
+    _setup_process(background)
+    try:
+        while True:
+            request = connection.recv()
+            if request is None:
+                break
+            job, settings_data = request
+            _run_job(directory, job, settings_data)
+            connection.send("done")
+    except (EOFError, BrokenPipeError):
+        pass
+    finally:
+        connection.close()
+
+
+class _WarmSession:
+    def __init__(self, context, directory, key, background):
+        self.key = key
+        self.connection, child_connection = context.Pipe()
+        self.child = context.Process(target=_warm_loop, args=(directory, child_connection, background))
+        self.completed = False
+        self.last_finished = time.monotonic()
+        try:
+            self.child.start()
+        except BaseException:
+            self.connection.close()
+            raise
+        finally:
+            child_connection.close()
+
+    def submit(self, job, settings):
+        self.completed = False
+        self.connection.send((job, settings.model_dump()))
+
+    def wait(self, timeout):
+        try:
+            if self.connection.poll(timeout):
+                self.completed = self.connection.recv() == "done"
+                self.last_finished = time.monotonic()
+        except (EOFError, OSError):
+            # The parent handles exit/retry and will discard this worker.
+            self.child.join(timeout=1)
+
+    def close(self):
+        child = self.child
+        if child.is_alive():
+            if self.completed:
+                try:
+                    self.connection.send(None)
+                    child.join(timeout=3)
+                except (OSError, EOFError):
+                    pass
+            if child.is_alive():
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    child.terminate()
+                child.join(timeout=3)
+            # Include any FFmpeg descendants if the leader exited first.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                if child.is_alive():
+                    child.kill()
+            child.join(timeout=5)
+        self.connection.close()
+        child.close()
+
+
 class Service:
     def __init__(self, store: ConfigStore, db: Database):
         self.store, self.db = store, db
@@ -101,6 +180,7 @@ class Service:
         self.plex_busy = False
         self.plex_unreachable = False
         self.child_pid = None
+        self._warm = None
 
     def start(self):
         self.lock_file = (self.store.directory / "service.lock").open("a")
@@ -224,7 +304,36 @@ class Service:
             return "Cannot reach Plex; background work deferred"
         return "Plex is playing; background work deferred"
 
+    def reconcile_completed(self, job):
+        """A successful publication only changes one path, not the ARR inventory."""
+        settings = self.store.get()
+        media = job["media"]
+        try:
+            if self.db.eligible(media, settings.providers(), healthy=False):
+                queue_media(Path(media), settings, self.db, time.time())
+                self.db.refresh_library_policy(paths=[media])
+        except (OSError, ValueError, sqlite3.OperationalError):
+            log.warning("Post-job reconciliation deferred to periodic scan", exc_info=True)
+
+    def _discard_warm(self):
+        warm, self._warm = self._warm, None
+        if warm is not None:
+            warm.close()
+            self.child_pid = None
+
+    @staticmethod
+    def _warm_key(settings, job):
+        return (settings.model, settings.device, settings.compute_type, settings.cpu_threads,
+                settings.fingerprint(), settings.discovery_fingerprint(),
+                job.get("origin", "backlog") not in {"manual", "import"})
+
     def worker(self):
+        try:
+            self._worker()
+        finally:
+            self._discard_warm()
+
+    def _worker(self):
         context = multiprocessing.get_context("spawn")
         while not self.stop_event.wait(1):
             try:
@@ -242,6 +351,13 @@ class Service:
                         self.plex_busy = settings.defer_during_plex
                         self.plex_unreachable = True
                 self.wait_reason = "Paused by user" if settings.paused else gate(settings, self.resources)
+                if self._warm is not None and (
+                    not settings.warm_model_seconds or settings.device != "xpu" or settings.external_asr.enabled
+                    or self.wait_reason or not self._warm.child.is_alive()
+                    or time.monotonic() - self._warm.last_finished >= settings.warm_model_seconds
+                    or self._warm.key[:6] != self._warm_key(settings, {})[:6]
+                ):
+                    self._discard_warm()
                 if self.wait_reason:
                     continue
                 background_reason = (
@@ -281,13 +397,27 @@ class Service:
                     except Exception:
                         pass
                     break
-                child = context.Process(
-                    target=run_job, args=(str(self.store.directory), job, settings.model_dump())
-                )
+                warm = None
                 try:
-                    child.start()
-                    self.child_pid = child.pid
+                    if settings.warm_model_seconds and settings.device == "xpu" and not settings.external_asr.enabled:
+                        key = self._warm_key(settings, job)
+                        if self._warm is not None and self._warm.key != key:
+                            self._discard_warm()
+                        if self._warm is None:
+                            self._warm = _WarmSession(context, str(self.store.directory), key, key[-1])
+                        warm = self._warm
+                        child = warm.child
+                        self.child_pid = child.pid
+                        warm.submit(job, settings)
+                    else:
+                        self._discard_warm()
+                        child = context.Process(
+                            target=run_job, args=(str(self.store.directory), job, settings.model_dump())
+                        )
+                        child.start()
+                        self.child_pid = child.pid
                 except Exception:
+                    self._discard_warm()
                     try:
                         self.db.update(
                             job["id"], expected_generation=job["generation"],
@@ -300,8 +430,13 @@ class Service:
                 wall_started = time.time()
                 self.wait_reason = ""
                 interrupted = None
-                while child.is_alive():
-                    child.join(timeout=1)
+                while child.is_alive() and (warm is None or not warm.completed):
+                    if warm is not None:
+                        warm.wait(1)
+                        if warm.completed:
+                            break
+                    else:
+                        child.join(timeout=1)
                     current = self.store.get()
                     try:
                         latest = self.db.get(job["id"])
@@ -373,7 +508,7 @@ class Service:
                     except Exception:
                         log.exception("Failed to update job %s after completion", job["id"])
                 elif latest and latest["state"] == "completed":
-                    self.scan_event.set()
+                    self.reconcile_completed(latest)
                 # A job discarded because its inputs moved on did no inference, so it must not
                 # spend the background budget or start a cooldown. Otherwise a library-wide
                 # re-sign leaves the worker idling between jobs that never ran.
@@ -384,10 +519,16 @@ class Service:
                         self.db.record_usage(wall_started, time.monotonic() - started)
                     except Exception:
                         pass
-                self.child_pid = None
-                child.close()
+                if warm is not None:
+                    if interrupted or not warm.completed or not latest or latest["state"] in {"retry", "failed"}:
+                        self._discard_warm()
+                else:
+                    self.child_pid = None
+                    child.close()
                 shutil.rmtree(self.store.directory / "work", ignore_errors=True)
             except sqlite3.OperationalError as error:
+                self._discard_warm()
                 log.warning("Database is busy (%s); worker will retry", error)
             except Exception:
+                self._discard_warm()
                 log.exception("Worker encountered unexpected error; will retry")

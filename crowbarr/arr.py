@@ -131,6 +131,7 @@ class ArrClient:
         self._metrics = dict(requests=0, attempts=0, completed_items=0, submitted_items=0,
                              pending_items=0, peak_pending_items=0, active_requests=0,
                              peak_active_requests=0, in_flight_items=0, peak_in_flight_items=0)
+        self.skipped: list[str] = []  # Titles with existing files omitted by monitored_only.
         self.client = httpx.Client(
             timeout=20,
             follow_redirects=False,
@@ -261,6 +262,7 @@ class ArrClient:
         return [file for file in result.files if file.file_id == file_id]
 
     def catalog(self) -> list[ManagedFile]:
+        self.skipped.clear()
         files = sorted((file for item in self.iter_catalog_items() for file in item.files),
                        key=lambda file: (file.provider, file.item_id, file.file_id))
         self._check_cancelled()
@@ -356,6 +358,11 @@ class ArrClient:
             if not isinstance(item.get("monitored"), bool):
                 raise ValueError("Manager item is missing monitoring metadata")
             if not item["monitored"]:
+                has_files = (item.get("hasFile") if self.provider == "radarr"
+                             else (item.get("statistics") or {}).get("episodeFileCount"))
+                if has_files:
+                    with self._metrics_lock:
+                        self.skipped.append(item.get("title", ""))
                 return CatalogItem(self.provider, item_id, self.discovery_fingerprint, ())
         if self.provider == "radarr":
             if not isinstance(item.get("hasFile"), bool):

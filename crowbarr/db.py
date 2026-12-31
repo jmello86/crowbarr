@@ -50,6 +50,7 @@ class Database:
                     PRIMARY KEY(provider, file_id)
                 );
                 CREATE INDEX IF NOT EXISTS managed_path ON managed_media(path);
+                CREATE INDEX IF NOT EXISTS managed_prov_path ON managed_media(provider, path);
                 CREATE TABLE IF NOT EXISTS provider_sync (
                     provider TEXT PRIMARY KEY, last_attempt REAL NOT NULL, last_success REAL,
                     healthy INTEGER NOT NULL, file_count INTEGER NOT NULL, error TEXT,
@@ -628,6 +629,7 @@ class Database:
 
     def update(self, job_id: int, *, expected_generation: int | None = None, **values) -> bool:
         allowed = {
+            "signature",
             "state",
             "stage",
             "ready",

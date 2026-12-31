@@ -83,6 +83,11 @@ def test_every_setting_has_a_control_in_the_page_code():
     elsewhere = {"language", "model", "paused", "sonarr", "radarr", "bazarr", "plex", "plex_mappings"}
     controls = re.compile(r'(?:numeric|check|select)\(\s*"(\w+)"|name="(\w+)"')
     present = {a or b for a, b in controls.findall(SCRIPT)}
+    # Nested external connection fields are actual controls, not flat settings.
+    from crowbarr.config import ExternalASR
+    nested = set(re.findall(r'name="external_asr\.(\w+)"', SCRIPT))
+    assert nested == set(ExternalASR.model_fields)
+    present.add("external_asr")
     missing = set(Settings.model_fields) - elsewhere - present
     assert not missing, f"no control for: {sorted(missing)}"
 

@@ -167,25 +167,45 @@ def test_with_it_on_a_damaged_subtitle_is_replaced_not_sent_to_review(feature, t
     assert feature.with_suffix(".en.srt").read_text() == original
 
 
-def test_a_generated_subtitle_is_built_from_a_second_filtered_hearing(feature, tmp_path):
-    """Filter-off text is untested for writing subtitles, so generation keeps the filter."""
+def test_with_it_on_a_replacement_is_written_from_the_unfiltered_hearing(feature, tmp_path):
+    """The filtered transcript missed about twice as many lines people had written."""
     words = damaged_subtitle(feature)
     transcriber, calls = hearing(words)
     settings, db, job = queued_on(feature, tmp_path)
     process(job, settings, db.path.parent, db, transcriber, alignment_stub)
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
-def test_with_it_on_a_retimed_subtitle_waits_for_review(feature, tmp_path):
+@pytest.mark.parametrize("high_accuracy", [True, False])
+def test_the_setting_decides_the_filter_when_there_is_no_subtitle(feature, tmp_path, monkeypatch, high_accuracy):
+    _, whole = sampled_hearing(monkeypatch, film(MINUTES)[1])
+    settings, db, job = (queued_on if high_accuracy else queued)(feature, tmp_path)
+    result = process(job, settings, db.path.parent, db, aligner=alignment_stub)
+    assert json.loads(result["report"])["mode"] == "generated"
+    assert whole == [not high_accuracy]
+
+
+def test_with_it_on_words_from_unsure_stretches_are_not_written(feature, tmp_path):
+    """With the filter off the model also guesses at noise, and scores those stretches zero."""
+    words = film(MINUTES)[1] + [Word(MINUTES * 60 - 20, MINUTES * 60 - 19, "phantom.", 0.0)]
+    transcriber, _ = hearing(words)
+    settings, db, job = queued_on(feature, tmp_path)
+    process(job, settings, db.path.parent, db, transcriber, alignment_stub)
+    assert "phantom" not in feature.with_suffix(".crowbarr.en.srt").read_text()
+
+
+def test_with_it_on_a_passing_retimed_subtitle_is_published(feature, tmp_path):
     cues, words = film(MINUTES)
     late = [Cue(c.start + 5, c.end + 5, c.text) for c in cues]
     feature.with_suffix(".en.srt").write_text(render_srt(late))
     transcriber, _ = hearing(words)
     settings, db, job = queued_on(feature, tmp_path)
     result = process(job, settings, db.path.parent, db, transcriber, alignment_stub)
-    assert result["state"] == "review"
-    assert any("held for review" in issue for issue in json.loads(result["report"])["issues"])
-    assert not feature.with_suffix(".crowbarr.en.srt").exists()
+    assert result["state"] == "completed"
+    report = json.loads(result["report"])
+    assert report["audit"]["after"]["decision"] == "pass"
+    assert not report["issues"]
+    assert feature.with_suffix(".crowbarr.en.srt").exists()
 
 
 def covered_by_a_sample(windows, first, last):

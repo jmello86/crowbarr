@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 from threading import RLock
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def hash_password(password: str) -> str:
@@ -117,6 +117,25 @@ FINGERPRINT_FIELDS = (
 )
 
 
+class ExternalASR(Connection):
+    """Opt-in private recognition endpoint. Never route audio externally by default."""
+
+    enabled: bool = False
+    model: str = Field(default="", max_length=128)
+    revision: str = Field(default="", max_length=128)
+    timeout_seconds: int = Field(default=300, ge=5, le=1800)
+
+    @model_validator(mode="after")
+    def configured(self):
+        if self.enabled and not (self.url and self.model.strip() and self.revision.strip()):
+            raise ValueError("External ASR requires an endpoint, model and model revision")
+        return self
+
+    def identity(self) -> dict:
+        return {"url": self.url, "model": self.model, "revision": self.revision,
+                "contract": "crowbarr-word-confidence-v1"}
+
+
 class Settings(BaseModel):
     roots: list[str] = Field(default_factory=list, max_length=32)
     language: str = "en"
@@ -124,6 +143,8 @@ class Settings(BaseModel):
     device: str = "cpu"
     compute_type: str = "int8"
     cpu_threads: int = Field(default=2, ge=1, le=64)
+    warm_model_seconds: int = Field(default=0, ge=0, le=600)
+    external_asr: ExternalASR = Field(default_factory=ExternalASR)
     scan_seconds: int = Field(default=300, ge=10, le=86400)
     sync_request_workers: int = Field(default=4, ge=1, le=8, strict=True)
     settle_seconds: int = Field(default=120, ge=0, le=86400)
@@ -244,7 +265,10 @@ class Settings(BaseModel):
             json.dumps(
                 # Off hashes as it did before this setting existed, so upgrading does not
                 # re-check a library that never asked for it.
-                {k: getattr(self, k) for k in FINGERPRINT_FIELDS if k != "high_accuracy" or self.high_accuracy},
+                {
+                    **{k: getattr(self, k) for k in FINGERPRINT_FIELDS if k != "high_accuracy" or self.high_accuracy},
+                    **({"external_asr": self.external_asr.identity()} if self.external_asr.enabled else {}),
+                },
                 sort_keys=True,
             ).encode()
         ).hexdigest()
@@ -334,6 +358,6 @@ class ConfigStore:
 
     def public(self) -> dict:
         data = self.get().model_dump()
-        for key in ("sonarr", "radarr", "bazarr", "plex"):
+        for key in ("sonarr", "radarr", "bazarr", "plex", "external_asr"):
             data[key]["has_api_key"] = bool(data[key].pop("api_key"))
         return data
