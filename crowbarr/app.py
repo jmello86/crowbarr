@@ -412,7 +412,7 @@ def create_app(directory: Path | None = None, background: bool = True) -> FastAP
     @app.put("/api/settings", dependencies=[Depends(authenticate)])
     def save_settings(payload: dict, tasks: BackgroundTasks):
         previous = store.get()
-        for name in ("sonarr", "radarr", "bazarr", "plex"):
+        for name in ("sonarr", "radarr", "bazarr", "plex", "external_asr"):
             if name in payload and isinstance(payload[name], dict):
                 value = payload[name]
                 if not value.get("api_key") and value.get("url"):

@@ -790,8 +790,13 @@ function megabytes(size) {
 function recheckFields() {
   return settings?.recheck_fields || [];
 }
+function externalASRChanged() {
+  const identity = (value) => value?.enabled ? [value.url, value.model, value.revision] : null;
+  return savedSettings && JSON.stringify(identity(settings.external_asr)) !==
+    JSON.stringify(identity(savedSettings.external_asr));
+}
 function saveActions() {
-  const changed = recheckFields().some(
+  const changed = externalASRChanged() || recheckFields().some(
     (key) => savedSettings && settings[key] !== savedSettings[key],
   );
   if (!changed) return `<button class="button primary" type="submit">Save changes</button>`;
@@ -884,6 +889,7 @@ function capabilitiesPending() {
   return !settings.capabilities || settings.capabilities.status === "checking";
 }
 function settingsPage() {
+  const external = settings.external_asr || { enabled: false, url: "", model: "", revision: "", timeout_seconds: 300 };
   const capabilities = settings.capabilities;
   const checking = capabilitiesPending();
   if (checking) loadCapabilities();
@@ -987,7 +993,18 @@ function settingsPage() {
           1,
           64,
           "Used for CPU processing and for refinement. Ignored while recognition runs on the GPU. Setting it above the machine's core count makes jobs slower.",
-        )));
+        ) + numeric("warm_model_seconds", "Keep Intel model warm (seconds)", 0, 600,
+          "0 uses a fresh job process. A nonzero value reuses the Intel worker until idle, paused, settings change or memory is tight."
+        ))) + settingPanel(
+          "Optional private speech service",
+          "Keep disabled for local inference. Enable only after a private service supports Crowbarr's word-confidence contract. Changing the endpoint, model or revision can re-check your library.",
+          `<label class="check-field wide"><input type="checkbox" name="external_asr.enabled" ${external.enabled ? "checked" : ""}><span>Use external speech recognition<small>Audio chunks are sent to the configured service. Invalid or unavailable service responses fail closed; there is no automatic CPU fallback.</small></span></label>
+          <label>API base URL<input type="url" name="external_asr.url" value="${esc(external.url)}" placeholder="http://private-host:port/v1" autocomplete="off"></label>
+          <label>API key<input type="password" name="external_asr.api_key" value="${esc(external.api_key || "")}" placeholder="${external.has_api_key ? "Saved · leave blank to keep" : "Optional scoped key"}" autocomplete="new-password"></label>
+          <label>Model<input name="external_asr.model" value="${esc(external.model)}"></label>
+          <label>Model revision<input name="external_asr.revision" value="${esc(external.revision)}"><small>Pin the server model/configuration identity so old cached words cannot be mistaken for a different model.</small></label>
+          <label>Request timeout (seconds)<input type="number" name="external_asr.timeout_seconds" min="5" max="1800" step="1" value="${esc(external.timeout_seconds)}" required></label>`
+        );
   if (section === "resources")
     content = settingPanel(
       "Background schedule",
@@ -1253,7 +1270,7 @@ function captureSettings() {
       });
       if (name === "plex") settings.plex_mappings = mappings;
       else settings[name].mappings = mappings;
-    } else if (key) settings[name][key] = value;
+    } else if (key) (settings[name] ||= {})[key] = value;
     else
       settings[name] =
         name === "roots"
@@ -2026,7 +2043,7 @@ document.addEventListener("submit", async (event) => {
   submit.disabled = true;
   try {
     captureSettings();
-    const recheckChanged = recheckFields().some(
+    const recheckChanged = externalASRChanged() || recheckFields().some(
       (key) => savedSettings && settings[key] !== savedSettings[key],
     );
     const budgetChanged =

@@ -31,7 +31,7 @@ def _load_model(settings: Settings, cache: Path):
     import whisper.timing as timing
 
     global _model, _key
-    key = (settings.model, settings.compute_type)
+    key = (settings.model, settings.compute_type, settings.cpu_threads, str(cache.resolve()))
     if _key == key and _model is not None:
         return _model
     _model, _key = None, None

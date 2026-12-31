@@ -22,6 +22,7 @@ from .library import allowed, signature, source_subtitle, subtitle_sources
 from .media import (
     ReviewRequired,
     audio_candidates,
+    audio_timeline,
     choose_audio,
     duration_seconds,
     embedded_subtitles,
@@ -29,7 +30,7 @@ from .media import (
     probe,
     unreadable_subtitles,
 )
-from .subtitles import Cue, Word, match_passages, parse_srt, render_srt, validate_cues
+from .subtitles import Cue, Word, match_cache, match_passages, parse_srt, render_srt, validate_cues
 from .version import RECOGNITION_POLICY_VERSION
 
 # How much of a retimed file has to come from its own matched speech. Cues with nothing
@@ -309,6 +310,7 @@ def _recognized_words(
     transcriber,
     windows=None,
     speech_filter: bool = True,
+    ensure_audio=None,
 ) -> tuple[list[Word], list[str], bool]:
     stat = media.stat()
     transcript_key = hashlib.sha256(
@@ -324,6 +326,7 @@ def _recognized_words(
                 "compute_type": settings.compute_type,
                 "allow_untagged_audio": settings.allow_untagged_audio,
                 "windows": windows,
+                **({"external_asr": settings.external_asr.identity()} if settings.external_asr.enabled else {}),
                 # Absent when on, so transcripts cached before this option stay valid.
                 **({} if speech_filter else {"speech_filter": False}),
             },
@@ -346,6 +349,8 @@ def _recognized_words(
                 return words, list(payload.get("issues", [])), True
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             pass
+    if ensure_audio is not None:
+        audio = ensure_audio()
     if windows:
         from .inference import transcribe_windows
 
@@ -407,9 +412,11 @@ def process(
     token = runtime_reporter.set(
         lambda runtime: db.update(job["id"], recognition_runtime=json.dumps(runtime))
     )
+    lexical = match_cache.set({})
     try:
         return _process(job, settings, directory, db, transcriber, aligner)
     finally:
+        match_cache.reset(lexical)
         runtime_reporter.reset(token)
 
 
@@ -464,7 +471,13 @@ def _process(
     work.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"{job['id']}-", dir=work) as temporary:
         audio = Path(temporary) / "audio.wav"
-        offset, duration = extract_audio(media, audio, metadata, audio_stream)
+        offset, duration = audio_timeline(metadata, audio_stream)
+
+        def ensure_audio():
+            # Cache-only audits and provider retries need no PCM materialization.
+            if not audio.exists():
+                extract_audio(media, audio, metadata, audio_stream)
+            return audio
         issues = []
         warnings = []
         if audio_selection["note"]:
@@ -522,7 +535,7 @@ def _process(
                 except (ValueError, AttributeError):
                     language_evidence = None
             if language_evidence is None:
-                language_evidence = verify_audio_language(audio, settings, cache)
+                language_evidence = verify_audio_language(ensure_audio(), settings, cache)
                 atomic_write(language_path, json.dumps(language_evidence))
         # An English track Crowbarr cannot decode is still worth reporting: without this
         # the job looks as though the file had no English subtitle at all.
@@ -576,13 +589,13 @@ def _process(
         if cache_transcript:
             words, transcription_issues, transcript_cache_hit = _recognized_words(
                 media, audio, settings, directory, cache, transcriber, windows=windows,
-                speech_filter=not (settings.high_accuracy and not windows),
+                speech_filter=not (settings.high_accuracy and not windows), ensure_audio=ensure_audio,
             )
             # Say so plainly: a reused transcript finishes in seconds, and that speed
             # must not be mistaken for what a file takes the first time.
             db.update(job["id"], cached=1 if transcript_cache_hit else 0)
         else:
-            words, transcription_issues = transcriber(audio, settings, cache)
+            words, transcription_issues = transcriber(ensure_audio(), settings, cache)
             transcript_cache_hit = False
         # ASR uncertainty is local evidence quality, not a global publication veto.
         warnings.extend(transcription_issues)
@@ -626,7 +639,7 @@ def _process(
             db.update(job["id"], stage=recognition_stage[0])
             words, transcription_issues, transcript_cache_hit = _recognized_words(
                 media, audio, settings, directory, cache, transcriber,
-                speech_filter=not settings.high_accuracy,
+                speech_filter=not settings.high_accuracy, ensure_audio=ensure_audio,
             )
             warnings.extend(transcription_issues)
             windows = []
@@ -859,7 +872,7 @@ def _process(
             if refine_generated:
                 alignment_passages = _distributed_sample(eligible_passages, duration)
                 try:
-                    aligned, alignment_issues = aligner(audio, alignment_passages, settings, cache)
+                    aligned, alignment_issues = aligner(ensure_audio(), alignment_passages, settings, cache)
                 except ImportError:
                     # Minimal source installs can omit optional refinement dependencies.
                     # Keep usable Whisper timings and report the missing capability.

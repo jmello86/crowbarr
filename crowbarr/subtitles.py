@@ -5,8 +5,25 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from contextvars import ContextVar
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+
+# Scope exact lexical matching blocks to the current media job, not the process.
+# Timing/confidence evaluation and n-gram uniqueness remain independent.
+match_cache = ContextVar("subtitle_match_cache", default=None)
+
+
+def matching_blocks(source: list[str], heard: list[str]):
+    cache = match_cache.get()
+    if cache is None:
+        return SequenceMatcher(None, source, heard, autojunk=False).get_matching_blocks()
+    key = (tuple(source), tuple(heard))
+    if key not in cache:
+        if len(cache) >= 4:
+            del cache[next(iter(cache))]
+        cache[key] = SequenceMatcher(None, source, heard, autojunk=False).get_matching_blocks()
+    return cache[key]
 
 
 @dataclass
@@ -162,10 +179,14 @@ def match_passages(cues: list[Cue], words: list[Word], minimum: float = 0.75) ->
     if len(source_tokens) > 60000 or len(audio_tokens) > 60000:
         raise ValueError("Transcript exceeds the 60,000-token matching limit")
     n = 3
-    source_grams = Counter(tuple(source_tokens[i : i + n]) for i in range(len(source_tokens) - n + 1))
-    audio_grams = Counter(tuple(audio_tokens[i : i + n]) for i in range(len(audio_tokens) - n + 1))
     matches = {}
-    for block in SequenceMatcher(None, source_tokens, audio_tokens, autojunk=False).get_matching_blocks():
+    if source_tokens and audio_tokens:
+        source_grams = Counter(tuple(source_tokens[i : i + n]) for i in range(len(source_tokens) - n + 1))
+        audio_grams = Counter(tuple(audio_tokens[i : i + n]) for i in range(len(audio_tokens) - n + 1))
+        blocks = matching_blocks(source_tokens, audio_tokens)
+    else:
+        blocks = []
+    for block in blocks:
         if block.size < n:
             continue
         unique = any(

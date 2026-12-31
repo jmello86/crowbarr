@@ -103,12 +103,17 @@ def choose_audio(metadata: dict, settings: Settings) -> dict:
     return candidates[0]["stream"]
 
 
-def extract_audio(media: Path, destination: Path, metadata: dict, stream: dict) -> tuple[float, float]:
+def audio_timeline(metadata: dict, stream: dict) -> tuple[float, float]:
     origin = float(metadata.get("format", {}).get("start_time", 0))
     offset = float(stream.get("start_time", origin)) - origin
     duration = duration_seconds(metadata)
     if not math.isfinite(offset):
         raise ReviewRequired("Video has an invalid or unknown timeline")
+    return offset, duration
+
+
+def extract_audio(media: Path, destination: Path, metadata: dict, stream: dict) -> tuple[float, float]:
+    offset, duration = audio_timeline(metadata, stream)
     subprocess.run(
         [
             "ffmpeg",

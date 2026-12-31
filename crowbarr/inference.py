@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 _resident = None
 _resident_key = None
 _resident_runtime = {}
+_language_detector = None
+_language_key = None
 runtime_reporter = ContextVar("recognition_runtime_reporter", default=None)
 
 
@@ -80,10 +82,18 @@ def verify_audio_language(audio: Path, settings: Settings, cache: Path) -> dict:
     import numpy as np
     from faster_whisper import WhisperModel
 
-    detector = WhisperModel(
-        "small", device="cpu", compute_type="int8", cpu_threads=settings.cpu_threads,
-        num_workers=1, download_root=str(cache / "whisper"),
-    )
+    global _language_detector, _language_key
+    key = (str(cache.resolve()), settings.cpu_threads)
+    if settings.warm_model_seconds and _language_key == key and _language_detector is not None:
+        detector = _language_detector
+    else:
+        _language_detector, _language_key = None, None
+        detector = WhisperModel(
+            "small", device="cpu", compute_type="int8", cpu_threads=settings.cpu_threads,
+            num_workers=1, download_root=str(cache / "whisper"),
+        )
+        if settings.warm_model_seconds and settings.device == "xpu" and not settings.external_asr.enabled:
+            _language_detector, _language_key = detector, key
     samples = []
     try:
         with wave.open(str(audio), "rb") as stream:
@@ -111,12 +121,17 @@ def verify_audio_language(audio: Path, settings: Settings, cache: Path) -> dict:
         return language_verdict(samples, settings.language)
     finally:
         del detector
-        gc.collect()
+        if _language_detector is None:
+            gc.collect()
 
 
 def transcribe(
     audio: Path, settings: Settings, cache: Path, speech_filter: bool = True
 ) -> tuple[list[Word], list[str]]:
+    if settings.external_asr.enabled:
+        from .external_inference import transcribe_external
+
+        return transcribe_external(audio, settings, speech_filter)
     if settings.device == "xpu":
         from .intel_inference import transcribe_intel
 

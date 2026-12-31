@@ -100,6 +100,13 @@ release with split versioning requeues nothing.
 `APPLICATION_VERSION`. Identifies a published release. Changing it alone never
 re-audits anything.
 
+### 0.4.21 (candidate)
+
+- Index audit anchor lookups, skip empty-source lexical matching work, materialize audio only on demand, and reconcile the affected media path after a completed publication rather than waking full discovery.
+- Opt-in bounded warm Intel recognition worker; 0 seconds (default) preserves per-job isolation. Recycle on idle, pause, settings or priority changes, failures, and cancellation.
+- Optional private ASR endpoint with strict per-word confidence, language, revision and speech-filter validation. Disabled by default; incompatible responses fail closed. No recognition or audit policy bump from the performance changes.
+- Upstream High Accuracy and Bazarr behavior is incorporated from 0.4.20; test the candidate in isolation before production.
+
 ### 0.4.20
 
 - Merge official 0.4.20; retain fork-specific Intel inference and concurrent discovery.

@@ -5,11 +5,11 @@ Unmatched dialogue is uncertainty, never evidence that the subtitle is synchroni
 """
 
 import math
+from bisect import bisect_left, bisect_right
 from collections import Counter
-from difflib import SequenceMatcher
 from statistics import median
 
-from .subtitles import Cue, Word, match_passages, tokens, validate_cues
+from .subtitles import Cue, Word, match_passages, matching_blocks, tokens, validate_cues
 from .version import AUDIT_POLICY_VERSION
 
 AUDIT_VERSION = AUDIT_POLICY_VERSION
@@ -155,7 +155,7 @@ def _accounted_speech(cues: list[Cue], words: list[Word]) -> tuple[list[Word], s
     written_counts = Counter(tuple(written[i : i + size]) for i in range(len(written) - size + 1))
     heard_counts = Counter(tuple(heard[i : i + size]) for i in range(len(heard) - size + 1))
     accounted = set()
-    for block in SequenceMatcher(None, written, heard, autojunk=False).get_matching_blocks():
+    for block in matching_blocks(written, heard):
         if block.size >= size and any(
             written_counts[gram] == 1 and heard_counts[gram] == 1
             for gram in (tuple(written[i : i + size]) for i in range(block.a, block.a + block.size - size + 1))
@@ -263,17 +263,38 @@ def with_section(verdict: dict, section: dict) -> dict:
     return result
 
 
+class _WordTimeIndex:
+    """Index starts only; end containment and original order stay unchanged."""
+
+    def __init__(self, words: list[Word]):
+        self.words = words
+        self.starts = [w.start for w in words]
+        self.ordered = all(math.isfinite(w.start) and math.isfinite(w.end) and w.end >= w.start
+                           for w in words) and all(
+            a <= b for a, b in zip(self.starts, self.starts[1:], strict=False)
+        )
+
+    def contained(self, start: float, end: float) -> list[Word]:
+        if not self.ordered or not math.isfinite(start) or not math.isfinite(end):
+            return [w for w in self.words if w.start >= start and w.end <= end]
+        lo = bisect_left(self.starts, start)
+        hi = bisect_right(self.starts, end)
+        # Valid intervals cannot be contained if their starts exceed end.
+        return [w for w in self.words[lo:hi] if w.end <= end]
+
+
 def audit(cues: list[Cue], words: list[Word], duration: float) -> dict:
     # Backends may return NumPy scalars; reports must contain native JSON values.
     cues = [Cue(float(c.start), float(c.end), c.text) for c in cues]
     words = [Word(float(w.start), float(w.end), w.text, float(w.probability)) for w in words]
     passages, match = match_passages(cues, words)
     evidence = []
+    word_index = _WordTimeIndex(words)
     for passage in passages:
         if passage.source_index is None:
             continue
         cue = cues[passage.source_index]
-        anchor_words = [w for w in words if w.start >= passage.start and w.end <= passage.end]
+        anchor_words = word_index.contained(passage.start, passage.end)
         probabilities = [w.probability for w in anchor_words if math.isfinite(w.probability)]
         confident = [probability for probability in probabilities if probability >= 0.8]
         # Isolated weak internal words are normal ASR noise. Boundary confidence and
