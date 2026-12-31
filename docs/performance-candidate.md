@@ -18,7 +18,9 @@ supervises generation/cancellation/timeouts and can kill the entire child
 process group. Priority class, model/processing configuration, pause, idle TTL,
 memory pressure, failed jobs, and shutdown retire the worker. The same worker
 can reuse both the XPU model and the CPU multilingual detector. The worker does
-not reserve GPU capacity globally: a production TTL must be chosen using measured
+not reserve GPU capacity globally. Fresh global XPU VRAM telemetry gates warm mode;
+unsupported or stale memory telemetry is not treated as proof of available capacity.
+After reclamation a cached low measurement may defer work until the next probe. A production TTL must be chosen using measured
 VRAM headroom and interference with other services. Do not turn off existing
 resource protections while testing.
 

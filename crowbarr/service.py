@@ -355,8 +355,6 @@ class Service:
                     not settings.warm_model_seconds or settings.device != "xpu" or settings.external_asr.enabled
                     or self.wait_reason or not self._warm.child.is_alive()
                     or time.monotonic() - self._warm.last_finished >= settings.warm_model_seconds
-                    or (self.resources.get("vram_free_mb") is not None
-                        and self.resources["vram_free_mb"] < settings.min_free_vram_mb)
                     or self._warm.key[:6] != self._warm_key(settings, {})[:6]
                 ):
                     self._discard_warm()
