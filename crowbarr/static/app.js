@@ -803,7 +803,7 @@ function saveActions() {
 }
 // One control per row, whose label is the state: Download, Select, Active. A model is
 // selectable only once it is on disk, so no job ever waits on a download.
-function assetTable(caption, rows, note) {
+function assetTable(caption, rows, note, belongsToSetting = false) {
   const body = rows
     .map(
       ([label, size, action]) =>
@@ -811,7 +811,7 @@ function assetTable(caption, rows, note) {
         `<td class="asset-state">${action}</td></tr>`,
     )
     .join("");
-  return `<div class="wide asset-table"><table><caption>${esc(caption)}</caption><tbody>${body}</tbody></table>${
+  return `<div class="wide asset-table${belongsToSetting ? " setting-downloads" : ""}"><table><caption>${esc(caption)}</caption><tbody>${body}</tbody></table>${
     note ? `<small>${esc(note)}</small>` : ""
   }</div>`;
 }
@@ -867,7 +867,7 @@ function refinementDownloads(software, alignment, available) {
     : needSoftware
       ? "PyTorch and WhisperX go into Crowbarr's data folder and need about 900 MB of disk space."
       : "";
-  return assetTable("Downloads for refinement", rows, note);
+  return assetTable("Downloads for refinement", rows, note, true);
 }
 function refreshSaveActions() {
   const bar = document.querySelector(".save-bar");
@@ -938,7 +938,7 @@ function settingsPage() {
       `English only. Multilingual small verifies the audio language on the CPU and downloads on first use if needed. Changing the model, device or precision re-checks ${recheckCount}.`,
       check(
         "high_accuracy",
-        `<span class="check-title">High Accuracy ${tip("Turns off the voice filter during full audits, so speech it would cut, such as dialogue over music, is heard too. Fewer good subtitles go to review. Full audits take about twice as long, so the GPU stays busy for longer. Retimed subtitles wait for your review. Turning this on re-checks your library.")}</span>`,
+        `<span class="check-title">High Accuracy ${tip("Turns off the voice filter during full audits and when writing subtitles, so speech it would cut, such as dialogue over music, is heard too. Fewer good subtitles go to review, and written subtitles miss fewer lines. That work takes about twice as long, so the GPU stays busy for longer. Turning this on re-checks your library.")}</span>`,
         "Slower full audits, and fewer good subtitles sent to review.",
       ) +
         modelChooser(settings.model, downloaded, fetching) +

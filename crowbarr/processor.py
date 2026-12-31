@@ -291,6 +291,15 @@ def _audit_source(cues, words, duration, windows, indices=None):
     return result
 
 
+def _writable(words: list[Word], settings: Settings) -> list[Word]:
+    """Words fit to put on screen.
+
+    With the voice filter off the model also guesses at noise. Recognition scores those
+    stretches zero, and they are left out of a subtitle written from the transcript.
+    """
+    return [w for w in words if w.probability > 0] if settings.high_accuracy else words
+
+
 def _recognized_words(
     media: Path,
     audio: Path,
@@ -567,7 +576,7 @@ def _process(
         if cache_transcript:
             words, transcription_issues, transcript_cache_hit = _recognized_words(
                 media, audio, settings, directory, cache, transcriber, windows=windows,
-                speech_filter=not (settings.high_accuracy and candidates and not windows),
+                speech_filter=not (settings.high_accuracy and not windows),
             )
             # Say so plainly: a reused transcript finishes in seconds, and that speed
             # must not be mistaken for what a file takes the first time.
@@ -644,7 +653,9 @@ def _process(
         selected = max(candidates, key=candidate_rank) if candidates else None
         original = selected["cues"] if selected else []
         db.update(job["id"], stage="Matching authored subtitles")
-        passages, report = match_passages(original, words, settings.min_match_ratio)
+        passages, report = match_passages(
+            original, words if original else _writable(words, settings), settings.min_match_ratio
+        )
         if windows and selected:
             report["matched_token_ratio"] = selected["audit"]["matched_token_ratio"]
         report.update(
@@ -679,8 +690,22 @@ def _process(
                 and before["matched_token_ratio"] < 0.5
             )
             if needs_alternative and settings.bazarr.url and settings.providers():
-                from .bazarr import try_alternative
+                from .bazarr import remove_rejected_download, try_alternative
 
+                if current(job, settings):
+                    removed = [
+                        c["path"].name
+                        for c in candidates
+                        if c["kind"] == "external"
+                        and c["audit"]["decision"] in UNUSABLE
+                        and remove_rejected_download(directory, media, c["path"], c["audit"]["reason"])
+                    ]
+                    if removed:
+                        # The remaining files are the input now, so this is not a change to
+                        # audit again.
+                        report["removed_downloads"] = removed
+                        job["signature"] = signature(media, source_subtitle(media, settings), settings)
+                        db.update(job["id"], signature=job["signature"])
                 db.update(job["id"], stage="Searching Bazarr alternatives before generation")
                 report["bazarr"] = try_alternative(settings, db, media, directory, job["id"])
                 atomic_write(directory / "reports" / f"{job['id']}.json", json.dumps(report, indent=2))
@@ -702,7 +727,12 @@ def _process(
                 # fresh subtitle costs nothing beyond what proving that spent, and
                 # parking the episode would throw the transcript away. The rejected
                 # sidecar is left on disk exactly as it was; Crowbarr publishes beside it.
-                if selected["kind"] == "external" and settings.bazarr.url and settings.providers():
+                if (
+                    selected["kind"] == "external"
+                    and selected["path"].exists()
+                    and settings.bazarr.url
+                    and settings.providers()
+                ):
                     from .bazarr import reject_source
 
                     report["rejected_source_hash"] = reject_source(
@@ -710,16 +740,8 @@ def _process(
                     )
                 report["replaced_source"] = selected["label"]
                 db.update(job["id"], stage="Generating a fresh subtitle for mismatched content")
-                if settings.high_accuracy:
-                    # Only the audit is proven with the filter off. A subtitle people read
-                    # is still written from the filtered transcript.
-                    db.update(job["id"], stage="Recognizing speech for a fresh subtitle")
-                    if cache_transcript:
-                        words, *_ = _recognized_words(media, audio, settings, directory, cache, transcriber)
-                    else:
-                        words, _ = transcriber(audio, settings, cache)
                 original, selected = [], None
-                passages, rewritten = match_passages(original, words, settings.min_match_ratio)
+                passages, rewritten = match_passages(original, _writable(words, settings), settings.min_match_ratio)
                 report.update(rewritten, mode="generated")
             elif before["decision"] == "pass" or not _worth_retiming(report):
                 # A verdict decides whether the timing needs replacing, not whether it
@@ -902,8 +924,6 @@ def _process(
                 )
             if not verdict["accepted"]:
                 issues.append(f"Retimed subtitle withheld because {verdict['reason']}")
-            if settings.high_accuracy:
-                issues.append("High Accuracy keeps retimed subtitles held for review")
         report.update(
             {
                 "mode": "authored_timing" if original else "generated",
